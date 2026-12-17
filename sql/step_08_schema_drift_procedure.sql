@@ -10,7 +10,17 @@ LANGUAGE SQL
 AS
 $$
 DECLARE
-  col_rec CURSOR FOR
+  rs RESULTSET;
+  v_col VARCHAR;
+  v_type VARCHAR;
+  v_alter_sql VARCHAR;
+  v_changes NUMBER DEFAULT 0;
+  v_added_cols VARCHAR DEFAULT '';
+  v_email_body VARCHAR;
+  v_subject VARCHAR;
+BEGIN
+  -- Parameters bind inside the body, not in a DECLARE-time cursor
+  rs := (
     SELECT s.COLUMN_NAME, s.DATA_TYPE
     FROM INFORMATION_SCHEMA.COLUMNS s
     WHERE s.TABLE_SCHEMA = 'SOURCE_ERP'
@@ -20,16 +30,9 @@ DECLARE
         WHERE t.TABLE_SCHEMA = 'TARGET_MART'
           AND t.TABLE_NAME = UPPER(:TGT_TABLE)
           AND t.COLUMN_NAME = s.COLUMN_NAME
-      );
-  v_col VARCHAR;
-  v_type VARCHAR;
-  v_alter_sql VARCHAR;
-  v_changes NUMBER DEFAULT 0;
-  v_added_cols VARCHAR DEFAULT '';
-  v_email_body VARCHAR;
-  v_subject VARCHAR;
-BEGIN
-  OPEN col_rec;
+      )
+  );
+  LET col_rec CURSOR FOR rs;
   FOR rec IN col_rec DO
     v_col := rec.COLUMN_NAME;
     v_type := rec.DATA_TYPE;
@@ -37,12 +40,11 @@ BEGIN
     EXECUTE IMMEDIATE :v_alter_sql;
 
     INSERT INTO OPENFLOW_CTL.SCHEMA_DRIFT_AUDIT_LOG (target_table_name, change_type, old_col_definition, new_col_definition)
-    VALUES (:TGT_TABLE, 'ADD_COLUMN', NULL, v_col || ' ' || v_type);
+    VALUES (:TGT_TABLE, 'ADD_COLUMN', NULL, :v_col || ' ' || :v_type);
 
     v_added_cols := v_added_cols || '\n  - ' || v_col || ' ' || v_type;
     v_changes := v_changes + 1;
   END FOR;
-  CLOSE col_rec;
 
   -- Real-time drift alert via COCO_EMAIL_INT (step_02)
   IF (v_changes > 0) THEN
