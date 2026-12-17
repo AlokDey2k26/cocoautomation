@@ -25,6 +25,9 @@ DECLARE
   v_type VARCHAR;
   v_alter_sql VARCHAR;
   v_changes NUMBER DEFAULT 0;
+  v_added_cols VARCHAR DEFAULT '';
+  v_email_body VARCHAR;
+  v_subject VARCHAR;
 BEGIN
   OPEN col_rec;
   FOR rec IN col_rec DO
@@ -36,9 +39,19 @@ BEGIN
     INSERT INTO OPENFLOW_CTL.SCHEMA_DRIFT_AUDIT_LOG (target_table_name, change_type, old_col_definition, new_col_definition)
     VALUES (:TGT_TABLE, 'ADD_COLUMN', NULL, v_col || ' ' || v_type);
 
+    v_added_cols := v_added_cols || '\n  - ' || v_col || ' ' || v_type;
     v_changes := v_changes + 1;
   END FOR;
   CLOSE col_rec;
+
+  -- Real-time drift alert via COCO_EMAIL_INT (step_02)
+  IF (v_changes > 0) THEN
+    v_email_body := 'Schema drift detected on SOURCE_ERP.' || UPPER(:SRC_TABLE) ||
+                    '. Columns propagated to TARGET_MART.' || UPPER(:TGT_TABLE) || ':' ||
+                    v_added_cols || '\n\nDetected at: ' || CURRENT_TIMESTAMP()::VARCHAR;
+    v_subject := 'COCO_DB schema drift: ' || v_changes || ' new column(s) on ' || UPPER(:TGT_TABLE);
+    CALL SYSTEM$SEND_EMAIL('COCO_EMAIL_INT', 'alokdey2k26@gmail.com', :v_subject, :v_email_body);
+  END IF;
 
   RETURN 'Schema drift check complete. Columns added: ' || v_changes;
 END;

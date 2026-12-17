@@ -1,0 +1,44 @@
+name: Deploy COCO_DB pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snowflake-deploy
+  cancel-in-progress: false
+
+env:
+  SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+  SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+  SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+  SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+  SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Snowflake CLI
+        uses: snowflakedb/snowflake-actions@v3
+
+      - name: Test connection
+        run: snow connection test -x
+
+      # step_11 (verification/test) is intentionally excluded
+      - name: Deploy step_01 through step_10
+        run: |
+          set -euo pipefail
+          for i in 01 02 03 04 05 06 07 08 09 10; do
+            f=$(ls sql/step_${i}_*.sql)
+            echo "::group::$f"
+            snow sql -f "$f" -x
+            echo "::endgroup::"
+          done
