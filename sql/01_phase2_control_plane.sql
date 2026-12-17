@@ -1,5 +1,3 @@
-mkdir -p sql
-
 # Step 01: Database & Schemas
 cat << 'EOF' > sql/step_01_database_and_schemas.sql
 CREATE DATABASE IF NOT EXISTS COCO_DB;
