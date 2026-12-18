@@ -82,6 +82,14 @@ jobs:
             echo "::error::Neither SNOWFLAKE_PRIVATE_KEY_RAW nor SNOWFLAKE_PASSWORD is set in GitHub Secrets."
             exit 1
           fi
+          # One-time idempotent prerequisites (roles, COCO_ETL_WH, integrations)
+          # run automatically ONLY if the configured CI role is ACCOUNTADMIN.
+          if [ "${SNOWFLAKE_ROLE^^}" = "ACCOUNTADMIN" ] && [ -f "sql/step_00b_ci_prereqs.sql" ]; then
+            echo "::group::sql/step_00b_ci_prereqs.sql"
+            snow sql -f "sql/step_00b_ci_prereqs.sql" -x
+            echo "::endgroup::"
+          fi
+
           SCRIPTS=(
             "sql/step_01_database_and_schemas.sql"
             "sql/step_02_notification_integration.sql"
