@@ -106,7 +106,14 @@ WHEN MATCHED THEN
     tgt.alert_category           = src.alert_category,
     tgt.channel_type             = src.channel_type,
     tgt.notification_integration = src.notification_integration,
-    tgt.recipient_target         = src.recipient_target,
+    tgt.recipient_target         = IFF(
+      src.channel_type = 'EMAIL'
+      AND src.recipient_target = 'data-platform-alerts@example.com'
+      AND tgt.recipient_target IS NOT NULL
+      AND tgt.recipient_target <> 'data-platform-alerts@example.com',
+      tgt.recipient_target,
+      src.recipient_target
+    ),
     tgt.is_enabled               = src.is_enabled,
     tgt.updated_at               = CURRENT_TIMESTAMP()
 WHEN NOT MATCHED THEN

@@ -2,7 +2,7 @@ name: Deploy COCO_DB Pipeline (Production)
 
 on:
   push:
-    branches: [main, feat/v2-data-ai-platform]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -70,6 +70,7 @@ jobs:
           SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
         run: |
           set -euo pipefail
           if [ -n "${SNOWFLAKE_PRIVATE_KEY_RAW:-}" ]; then
@@ -115,6 +116,13 @@ jobs:
             snow sql -f "$f" -x
             echo "::endgroup::"
           done
+
+          if [ -n "${ALERT_EMAIL:-}" ]; then
+            echo "::group::Update ALERT_CONFIG with configured ALERT_EMAIL secret"
+            SAFE_EMAIL="${ALERT_EMAIL//\'/\'\'}"
+            snow sql -x -q "UPDATE COCO_DB.OPENFLOW_CTL.ALERT_CONFIG SET recipient_target = '${SAFE_EMAIL}', is_enabled = TRUE, updated_at = CURRENT_TIMESTAMP() WHERE channel_type = 'EMAIL';"
+            echo "::endgroup::"
+          fi
 
       - name: Deploy Cortex Analyst Semantic Model & Streamlit Control Tower
         env:
