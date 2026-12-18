@@ -403,14 +403,39 @@ def run_cdc_cycle(
             summary.anomaly_injected = True
 
     # -------------------------------------------------------------------------
-    # Optional Schema Drift Test (non-breaking ADD COLUMN IF NOT EXISTS)
+    # Optional Schema Drift Test (adds next missing realistic non-breaking column)
     # -------------------------------------------------------------------------
     if inject_drift and cycle_num == 1:
+        drift_candidates = [
+            ("LOYALTY_TIER_SCORE", "NUMBER(10, 2)"),
+            ("CREDIT_LIMIT_USD", "NUMBER(12, 2)"),
+            ("PREFERRED_CHANNEL", "VARCHAR(50)"),
+            ("ACCOUNT_MANAGER_CODE", "VARCHAR(32)"),
+        ]
         if not dry_run and cur is not None:
-            cur.execute(
-                "ALTER TABLE COCO_DB.SOURCE_ERP.CUSTOMERS ADD COLUMN IF NOT EXISTS loyalty_tier_score NUMBER(10, 2)"
-            )
-        summary.drift_injected = True
+            existing_cols = {
+                str(r[0]).upper()
+                for r in _fetch_list(
+                    cur,
+                    """
+                    SELECT COLUMN_NAME
+                    FROM COCO_DB.INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = 'SOURCE_ERP' AND TABLE_NAME = 'CUSTOMERS'
+                    """,
+                )
+            }
+            for col_name, col_type in drift_candidates:
+                if col_name not in existing_cols:
+                    cur.execute(
+                        f"ALTER TABLE COCO_DB.SOURCE_ERP.CUSTOMERS ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                    )
+                    logger.info("Injected non-breaking schema drift column: SOURCE_ERP.CUSTOMERS.%s %s", col_name, col_type)
+                    summary.drift_injected = True
+                    break
+            else:
+                logger.info("All %d curated drift columns already exist on SOURCE_ERP.CUSTOMERS.", len(drift_candidates))
+        else:
+            summary.drift_injected = True
 
     return summary
 

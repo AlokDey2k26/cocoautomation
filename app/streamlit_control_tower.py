@@ -206,16 +206,74 @@ def render_scd2_explorer_tab(session: Any) -> None:
     st.subheader("SCD Type 2 Time-Travel Explorer (`TARGET_MART.DT_DIM_CUSTOMERS_SCD2`)")
 
     try:
+        scd_kpi_df = run_query(
+            session,
+            """
+            SELECT
+                COUNT(*)                                        AS total_rows,
+                COUNT(DISTINCT customer_id)                     AS distinct_customers,
+                SUM(IFF(NOT is_current, 1, 0))                  AS expired_versions,
+                SUM(IFF(is_deleted, 1, 0))                      AS soft_deleted_rows
+            FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+            """,
+        )
+        multi_df = run_query(
+            session,
+            """
+            SELECT
+                customer_id,
+                MAX_BY(customer_name, effective_from)           AS customer_name,
+                COUNT(*)                                        AS version_count,
+                SUM(IFF(NOT is_current, 1, 0))                  AS expired_versions,
+                MAX(IFF(is_deleted, 1, 0))::BOOLEAN             AS has_soft_delete,
+                MIN(effective_from)                             AS first_seen_ts,
+                MAX(effective_from)                             AS latest_change_ts
+            FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+            GROUP BY customer_id
+            HAVING COUNT(*) > 1 OR MAX(IFF(is_deleted, 1, 0)) = 1
+            ORDER BY version_count DESC, latest_change_ts DESC
+            """,
+        )
+        col1, col2, col3, col4 = st.columns(4)
+        total_rows = int(scd_kpi_df.iloc[0]["TOTAL_ROWS"]) if not scd_kpi_df.empty else 0
+        expired_cnt = int(scd_kpi_df.iloc[0]["EXPIRED_VERSIONS"]) if not scd_kpi_df.empty else 0
+        deleted_cnt = int(scd_kpi_df.iloc[0]["SOFT_DELETED_ROWS"]) if not scd_kpi_df.empty else 0
+        col1.metric("Total SCD2 Rows", f"{total_rows:,}")
+        col2.metric("Multi-Version / Deleted Customers", f"{len(multi_df):,}")
+        col3.metric("Expired Historical Versions", f"{expired_cnt:,}")
+        col4.metric("Soft-Deleted Rows", f"{deleted_cnt:,}")
+
+        if not multi_df.empty:
+            st.markdown("#### Customers with Active SCD2 History (Multi-Version or Soft-Deleted)")
+            st.dataframe(multi_df, use_container_width=True)
+        else:
+            st.info("No multi-version or soft-deleted customers yet. Run the Live ERP CDC Simulator to generate SCD2 updates.")
+    except Exception:
+        logger.exception("Could not load SCD2 summary metrics")
+        st.warning("Unable to load SCD2 summary metrics.")
+
+    try:
         customers_df = run_query(
             session,
             """
-            SELECT customer_id, customer_name
-            FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY customer_id
-                ORDER BY is_current DESC, effective_from DESC
-            ) = 1
-            ORDER BY customer_id
+            WITH counts AS (
+                SELECT customer_id, COUNT(*) AS version_count
+                FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+                GROUP BY customer_id
+            ),
+            latest AS (
+                SELECT customer_id, customer_name
+                FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY customer_id
+                    ORDER BY is_current DESC, effective_from DESC
+                ) = 1
+            )
+            SELECT l.customer_id, l.customer_name, c.version_count
+            FROM latest AS l
+            INNER JOIN counts AS c
+              ON l.customer_id = c.customer_id
+            ORDER BY c.version_count DESC, l.customer_id ASC
             """,
         )
     except Exception:
@@ -228,25 +286,63 @@ def render_scd2_explorer_tab(session: Any) -> None:
         return
 
     customer_options = {
-        f"{int(row['CUSTOMER_ID'])} — {row['CUSTOMER_NAME']}": int(row["CUSTOMER_ID"])
+        f"{int(row['CUSTOMER_ID'])} — {row['CUSTOMER_NAME']} ({int(row['VERSION_COUNT'])} versions)": int(row["CUSTOMER_ID"])
         for _, row in customers_df.iterrows()
     }
     selected_label = st.selectbox(
-        "Select Customer",
+        "Select Customer (sorted by most SCD2 versions first)",
         options=list(customer_options.keys()),
         key="scd2_customer_select",
     )
     selected_customer_id = customer_options[selected_label]
 
+    try:
+        full_history_df = run_query(
+            session,
+            """
+            SELECT
+                customer_sk,
+                customer_id,
+                customer_name,
+                email,
+                region_name,
+                country_code,
+                tier,
+                is_deleted,
+                effective_from,
+                effective_to,
+                is_current
+            FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+            WHERE customer_id = ?
+            ORDER BY effective_from DESC
+            """,
+            params=[selected_customer_id],
+        )
+    except Exception:
+        logger.exception("Failed to query customer SCD2 history")
+        st.warning("Unable to load SCD2 history for the selected customer.")
+        return
+
     col_opt1, col_opt2 = st.columns([1, 2])
     with col_opt1:
-        use_as_of = st.checkbox("Filter by Point-in-Time (As-Of Date)", value=False)
+        use_as_of = st.checkbox("Filter by Point-in-Time (As-Of Timestamp)", value=False)
     with col_opt2:
-        as_of_date = st.date_input("As-Of Date (UTC)", disabled=not use_as_of)
+        snapshot_options = [
+            pd.Timestamp(ts).strftime("%Y-%m-%d %H:%M:%S.%f")
+            for ts in full_history_df["EFFECTIVE_FROM"].dropna().tolist()
+        ]
+        if snapshot_options:
+            selected_snapshot = st.selectbox(
+                "As-Of Version Snapshot (exact timestamp)",
+                options=snapshot_options,
+                disabled=not use_as_of,
+                key="scd2_snapshot_select",
+            )
+        else:
+            selected_snapshot = None
 
     try:
-        if use_as_of:
-            as_of_ts_str = f"{as_of_date.isoformat()} 23:59:59"
+        if use_as_of and selected_snapshot:
             history_df = run_query(
                 session,
                 """
@@ -268,41 +364,44 @@ def render_scd2_explorer_tab(session: Any) -> None:
                   AND effective_to > TO_TIMESTAMP_LTZ(?)
                 ORDER BY effective_from DESC
                 """,
-                params=[selected_customer_id, as_of_ts_str, as_of_ts_str],
+                params=[selected_customer_id, selected_snapshot, selected_snapshot],
             )
         else:
-            history_df = run_query(
-                session,
-                """
-                SELECT
-                    customer_sk,
-                    customer_id,
-                    customer_name,
-                    email,
-                    region_name,
-                    country_code,
-                    tier,
-                    is_deleted,
-                    effective_from,
-                    effective_to,
-                    is_current
-                FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
-                WHERE customer_id = ?
-                ORDER BY effective_from DESC
-                """,
-                params=[selected_customer_id],
-            )
+            history_df = full_history_df
 
         st.metric("Matching SCD2 Versions", len(history_df))
         st.dataframe(history_df, use_container_width=True)
     except Exception:
-        logger.exception("Failed to query customer SCD2 history")
-        st.warning("Unable to load SCD2 history for the selected customer.")
+        logger.exception("Failed to query point-in-time customer SCD2 history")
+        st.warning("Unable to load point-in-time SCD2 history for the selected customer.")
 
 
 def render_schema_drift_tab(session: Any) -> None:
-    """Tab 3: Pipeline Table Registry & Schema Drift Audit Log."""
+    """Tab 3: Pipeline Table Registry, Schema Drift Audit Log & Live Column Sync."""
     st.subheader("Schema Drift Audit & Pipeline Table Registry")
+
+    try:
+        drift_kpi_df = run_query(
+            session,
+            """
+            SELECT
+                COUNT(*)                                                    AS total_events,
+                COALESCE(SUM(IFF(change_type = 'ADD_COLUMN', 1, 0)), 0)     AS auto_added,
+                COALESCE(SUM(IFF(change_type <> 'ADD_COLUMN', 1, 0)), 0)    AS breaking_alerts
+            FROM COCO_DB.OPENFLOW_CTL.SCHEMA_DRIFT_AUDIT_LOG
+            """,
+        )
+        reg_cnt_df = run_query(
+            session,
+            "SELECT COUNT(*) AS cnt FROM COCO_DB.OPENFLOW_CTL.PIPELINE_TABLE_REGISTRY WHERE is_active = TRUE",
+        )
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Active Registered Pipelines", int(reg_cnt_df.iloc[0]["CNT"]) if not reg_cnt_df.empty else 0)
+        c2.metric("Total Drift Events Logged", int(drift_kpi_df.iloc[0]["TOTAL_EVENTS"]) if not drift_kpi_df.empty else 0)
+        c3.metric("Auto-Added Columns", int(drift_kpi_df.iloc[0]["AUTO_ADDED"]) if not drift_kpi_df.empty else 0)
+        c4.metric("Breaking Change Alerts", int(drift_kpi_df.iloc[0]["BREAKING_ALERTS"]) if not drift_kpi_df.empty else 0)
+    except Exception:
+        logger.exception("Could not load schema drift KPIs")
 
     st.markdown("#### Active Pipeline Table Registry (`OPENFLOW_CTL.PIPELINE_TABLE_REGISTRY`)")
     try:
@@ -310,7 +409,7 @@ def render_schema_drift_tab(session: Any) -> None:
             session,
             """
             SELECT
-                registry_id,
+                COALESCE(registry_id, ROW_NUMBER() OVER (ORDER BY source_table_name, target_table_name)) AS registry_id,
                 source_schema,
                 source_table_name,
                 target_schema,
@@ -377,10 +476,49 @@ def render_schema_drift_tab(session: Any) -> None:
                 """,
                 params=[change_type_filter],
             )
-        st.dataframe(drift_df, use_container_width=True)
+        if drift_df.empty:
+            st.info("No schema drift audit events match this filter yet. Run the ERP Simulator with `inject_drift=true` to test live column propagation.")
+        else:
+            st.dataframe(drift_df, use_container_width=True)
     except Exception:
         logger.exception("Could not query SCHEMA_DRIFT_AUDIT_LOG")
         st.warning("Unable to load schema drift audit log.")
+
+    st.markdown("#### Live Source vs. Target Column Sync (`SOURCE_ERP.CUSTOMERS` vs `TARGET_MART.DIM_CUSTOMERS_SCD2`)")
+    try:
+        col_sync_df = run_query(
+            session,
+            """
+            WITH src AS (
+                SELECT column_name, data_type AS source_type, ordinal_position
+                FROM COCO_DB.INFORMATION_SCHEMA.COLUMNS
+                WHERE table_schema = 'SOURCE_ERP' AND table_name = 'CUSTOMERS'
+            ),
+            tgt AS (
+                SELECT column_name, data_type AS target_type
+                FROM COCO_DB.INFORMATION_SCHEMA.COLUMNS
+                WHERE table_schema = 'TARGET_MART' AND table_name = 'DIM_CUSTOMERS_SCD2'
+            )
+            SELECT
+                COALESCE(src.column_name, tgt.column_name) AS column_name,
+                src.source_type,
+                tgt.target_type,
+                CASE
+                    WHEN src.column_name IS NOT NULL AND tgt.column_name IS NOT NULL AND src.source_type = tgt.target_type THEN 'IN_SYNC'
+                    WHEN src.column_name IS NOT NULL AND tgt.column_name IS NULL THEN 'PENDING_PROPAGATION'
+                    WHEN src.column_name IS NULL THEN 'TARGET_SCD2_META'
+                    ELSE 'TYPE_DIFF'
+                END AS sync_status
+            FROM src
+            FULL OUTER JOIN tgt
+              ON src.column_name = tgt.column_name
+            ORDER BY COALESCE(src.ordinal_position, 999), column_name
+            """,
+        )
+        st.dataframe(col_sync_df, use_container_width=True)
+    except Exception:
+        logger.exception("Could not query INFORMATION_SCHEMA column comparison")
+        st.info("Live column sync comparison is unavailable for the current role.")
 
 
 def _render_anomaly_chart(df: pd.DataFrame, y_title: str) -> None:
