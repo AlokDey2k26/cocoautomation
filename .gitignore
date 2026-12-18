@@ -1,5 +1,11 @@
 .env
 *.pem
 *.p8
+*.key
+secrets/
 .DS_Store
 __pycache__/
+*.pyc
+.venv/
+htmlcov/
+.pytest_cache/

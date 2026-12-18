@@ -1,0 +1,8 @@
+name: coco_control_tower_env
+channels:
+  - snowflake
+dependencies:
+  - streamlit
+  - snowflake-snowpark-python
+  - pandas
+  - altair

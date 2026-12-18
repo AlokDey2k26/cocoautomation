@@ -1,0 +1,664 @@
+name: coco_erp_analytics
+description: >
+  Production Snowflake Cortex Analyst semantic model for the COCO Data & AI Platform
+  (COCO_DB.TARGET_MART). Covers Enterprise ERP orders, SCD Type 2 customer history,
+  product catalog, shipment fulfillment performance, and warehouse inventory health.
+  IMPORTANT: When joining orders to customers (DT_DIM_CUSTOMERS_SCD2), always filter
+  customers with is_current = TRUE AND COALESCE(is_deleted, FALSE) = FALSE unless
+  historical SCD2 versioning is explicitly requested, to avoid revenue fan-out.
+
+tables:
+  - name: orders
+    description: >
+      Enriched ERP customer orders with order-line aggregations, customer tier,
+      and geographic region attributes from DT_FACT_ORDERS.
+    base_table:
+      database: COCO_DB
+      schema: TARGET_MART
+      table: DT_FACT_ORDERS
+    primary_key:
+      columns:
+        - order_id
+    dimensions:
+      - name: order_id
+        synonyms:
+          - order number
+          - sales order id
+        description: Unique identifier for each ERP order.
+        expr: order_id
+        data_type: NUMBER
+        unique: true
+      - name: customer_id
+        synonyms:
+          - account id
+          - client id
+        description: Business key of the customer who placed the order.
+        expr: customer_id
+        data_type: NUMBER
+      - name: customer_name
+        synonyms:
+          - account name
+          - client name
+        description: Name of the customer associated with the order.
+        expr: customer_name
+        data_type: VARCHAR
+      - name: customer_tier
+        synonyms:
+          - tier
+          - segment
+          - account tier
+        description: Customer commercial tier (e.g., Enterprise, Mid-Market, SMB).
+        expr: customer_tier
+        data_type: VARCHAR
+        sample_values:
+          - Enterprise
+          - Mid-Market
+          - SMB
+      - name: region_name
+        synonyms:
+          - region
+          - sales region
+          - territory
+        description: Geographic sales region of the customer.
+        expr: region_name
+        data_type: VARCHAR
+        sample_values:
+          - North America
+          - Europe
+          - Asia-Pacific
+          - United States
+      - name: country_code
+        synonyms:
+          - country
+          - iso country
+        description: ISO country code of the customer region.
+        expr: country_code
+        data_type: VARCHAR
+      - name: order_status
+        synonyms:
+          - status
+          - fulfillment status
+        description: Current lifecycle status of the ERP order.
+        expr: order_status
+        data_type: VARCHAR
+        sample_values:
+          - CONFIRMED
+          - IN_TRANSIT
+          - DELAYED
+          - DELIVERED
+    time_dimensions:
+      - name: order_date
+        synonyms:
+          - order day
+          - purchase date
+          - sales date
+        description: Calendar date the order was placed.
+        expr: order_date
+        data_type: DATE
+      - name: updated_at
+        description: Timestamp when the order record was last updated.
+        expr: updated_at
+        data_type: TIMESTAMP_LTZ
+    measures:
+      - name: total_revenue
+        synonyms:
+          - revenue
+          - sales
+          - gross revenue
+          - order value
+        description: Total gross revenue in USD across orders.
+        expr: total_amount
+        data_type: NUMBER
+        default_aggregation: sum
+      - name: order_count
+        synonyms:
+          - number of orders
+          - total orders
+          - orders placed
+        description: Distinct count of ERP orders.
+        expr: order_id
+        data_type: NUMBER
+        default_aggregation: count_distinct
+      - name: avg_order_value
+        synonyms:
+          - AOV
+          - average order amount
+          - mean order value
+        description: Average revenue per order in USD.
+        expr: total_amount
+        data_type: NUMBER
+        default_aggregation: avg
+      - name: total_units
+        synonyms:
+          - units sold
+          - quantity ordered
+          - items sold
+        description: Total item units ordered across all order lines.
+        expr: total_units
+        data_type: NUMBER
+        default_aggregation: sum
+      - name: item_line_count
+        synonyms:
+          - order lines
+          - line items
+        description: Total count of order line items.
+        expr: item_line_count
+        data_type: NUMBER
+        default_aggregation: sum
+    filters:
+      - name: enterprise_orders
+        synonyms:
+          - enterprise segment orders
+        description: Restricts orders to Enterprise tier customers.
+        expr: UPPER(customer_tier) = 'ENTERPRISE'
+      - name: active_orders
+        synonyms:
+          - non-cancelled orders
+        description: Excludes cancelled orders from revenue calculations.
+        expr: UPPER(order_status) <> 'CANCELLED'
+
+  - name: customers
+    description: >
+      SCD Type 2 customer master dimension joined with geographic regions from
+      DT_DIM_CUSTOMERS_SCD2. Because multiple historical SCD2 versions exist per
+      customer_id, ALWAYS filter by is_current = TRUE AND COALESCE(is_deleted, FALSE) = FALSE
+      when joining with orders or counting active accounts; email PII is intentionally excluded.
+    base_table:
+      database: COCO_DB
+      schema: TARGET_MART
+      table: DT_DIM_CUSTOMERS_SCD2
+    primary_key:
+      columns:
+        - customer_sk
+    dimensions:
+      - name: customer_sk
+        description: Surrogate key identifying a specific SCD2 version of a customer.
+        expr: customer_sk
+        data_type: NUMBER
+        unique: true
+      - name: customer_id
+        synonyms:
+          - account id
+          - customer number
+        description: Natural business key of the customer (non-unique across SCD2 history).
+        expr: customer_id
+        data_type: NUMBER
+      - name: customer_name
+        synonyms:
+          - account name
+          - company name
+        description: Name of the customer account.
+        expr: customer_name
+        data_type: VARCHAR
+      - name: tier
+        synonyms:
+          - customer tier
+          - segment
+        description: Customer tier recorded in this SCD2 version.
+        expr: tier
+        data_type: VARCHAR
+        sample_values:
+          - Enterprise
+          - Mid-Market
+          - SMB
+      - name: region_name
+        synonyms:
+          - region
+          - territory
+        description: Geographic region of the customer.
+        expr: region_name
+        data_type: VARCHAR
+        sample_values:
+          - North America
+          - Europe
+          - Asia-Pacific
+          - United States
+      - name: country_code
+        synonyms:
+          - country
+        description: ISO country code of the customer region.
+        expr: country_code
+        data_type: VARCHAR
+      - name: is_current
+        synonyms:
+          - current version
+          - latest record
+        description: Boolean flag indicating the currently active SCD2 version.
+        expr: is_current
+        data_type: BOOLEAN
+      - name: is_deleted
+        synonyms:
+          - deleted flag
+          - churned flag
+        description: Boolean flag indicating a hard-deleted source customer.
+        expr: is_deleted
+        data_type: BOOLEAN
+    time_dimensions:
+      - name: effective_from
+        synonyms:
+          - valid from
+          - version start date
+        description: Start timestamp of this SCD2 customer version.
+        expr: effective_from
+        data_type: TIMESTAMP_LTZ
+      - name: effective_to
+        synonyms:
+          - valid to
+          - version end date
+        description: End timestamp of this SCD2 customer version.
+        expr: effective_to
+        data_type: TIMESTAMP_LTZ
+    measures:
+      - name: customer_count
+        synonyms:
+          - number of customers
+          - unique customers
+        description: Distinct count of customer business keys.
+        expr: customer_id
+        data_type: NUMBER
+        default_aggregation: count_distinct
+    filters:
+      - name: current_active_customers
+        synonyms:
+          - active customers
+        description: Returns only current, non-deleted customer records (required when joining orders to customers).
+        expr: is_current = TRUE AND COALESCE(is_deleted, FALSE) = FALSE
+
+  - name: products
+    description: >
+      Product catalog dimension enriched with category and supplier attributes
+      from DT_DIM_PRODUCTS.
+    base_table:
+      database: COCO_DB
+      schema: TARGET_MART
+      table: DT_DIM_PRODUCTS
+    primary_key:
+      columns:
+        - product_id
+    dimensions:
+      - name: product_id
+        synonyms:
+          - sku id
+          - item id
+        description: Unique product identifier.
+        expr: product_id
+        data_type: NUMBER
+        unique: true
+      - name: product_name
+        synonyms:
+          - product
+          - item name
+          - sku name
+        description: Display name of the product.
+        expr: product_name
+        data_type: VARCHAR
+      - name: category_name
+        synonyms:
+          - category
+          - product category
+        description: Merchandising category of the product.
+        expr: category_name
+        data_type: VARCHAR
+      - name: supplier_name
+        synonyms:
+          - supplier
+          - vendor
+        description: Primary supplier of the product.
+        expr: supplier_name
+        data_type: VARCHAR
+      - name: supplier_region
+        synonyms:
+          - vendor region
+        description: Geographic region of the supplier.
+        expr: supplier_region
+        data_type: VARCHAR
+        sample_values:
+          - North America
+          - Europe
+          - Asia-Pacific
+          - United States
+    time_dimensions:
+      - name: updated_at
+        description: Timestamp when the product record was last updated.
+        expr: updated_at
+        data_type: TIMESTAMP_LTZ
+    measures:
+      - name: avg_unit_price
+        synonyms:
+          - unit price
+          - average price
+          - catalog price
+        description: Average catalog unit price in USD.
+        expr: unit_price
+        data_type: NUMBER
+        default_aggregation: avg
+      - name: product_count
+        synonyms:
+          - number of products
+          - sku count
+        description: Distinct count of products in the catalog.
+        expr: product_id
+        data_type: NUMBER
+        default_aggregation: count_distinct
+
+  - name: shipments
+    description: >
+      Outbound shipment logistics and fulfillment SLA metrics from
+      DT_FACT_SHIPMENTS.
+    base_table:
+      database: COCO_DB
+      schema: TARGET_MART
+      table: DT_FACT_SHIPMENTS
+    primary_key:
+      columns:
+        - shipment_id
+    dimensions:
+      - name: shipment_id
+        synonyms:
+          - tracking id
+        description: Unique shipment identifier.
+        expr: shipment_id
+        data_type: NUMBER
+        unique: true
+      - name: order_id
+        description: Foreign key referencing the fulfilled order.
+        expr: order_id
+        data_type: NUMBER
+      - name: customer_id
+        description: Customer business key associated with the shipment.
+        expr: customer_id
+        data_type: NUMBER
+      - name: warehouse_name
+        synonyms:
+          - warehouse
+          - fulfillment center
+        description: Originating warehouse name.
+        expr: warehouse_name
+        data_type: VARCHAR
+      - name: warehouse_region
+        synonyms:
+          - fulfillment region
+        description: Geographic region of the originating warehouse.
+        expr: warehouse_region
+        data_type: VARCHAR
+        sample_values:
+          - North America
+          - Europe
+          - Asia-Pacific
+          - United States
+      - name: carrier
+        synonyms:
+          - shipping carrier
+          - courier
+          - logistics provider
+        description: Logistics carrier handling the shipment.
+        expr: carrier
+        data_type: VARCHAR
+      - name: shipment_status
+        synonyms:
+          - delivery status
+        description: Current status of the shipment.
+        expr: shipment_status
+        data_type: VARCHAR
+        sample_values:
+          - DELIVERED
+          - IN_TRANSIT
+          - DELAYED
+          - CONFIRMED
+      - name: is_delayed
+        synonyms:
+          - delayed flag
+          - late shipment
+        description: True when days_to_ship > 3 or shipment_status = 'DELAYED'.
+        expr: is_delayed
+        data_type: BOOLEAN
+    time_dimensions:
+      - name: shipped_date
+        synonyms:
+          - ship date
+          - dispatch date
+        description: Date the shipment left the warehouse.
+        expr: shipped_date
+        data_type: DATE
+      - name: order_date
+        description: Date the underlying order was placed.
+        expr: order_date
+        data_type: DATE
+      - name: updated_at
+        description: Timestamp when the shipment record was last updated.
+        expr: updated_at
+        data_type: TIMESTAMP_LTZ
+    measures:
+      - name: shipment_count
+        synonyms:
+          - total shipments
+          - number of shipments
+        description: Distinct count of shipments.
+        expr: shipment_id
+        data_type: NUMBER
+        default_aggregation: count_distinct
+      - name: avg_days_to_ship
+        synonyms:
+          - lead time
+          - average ship time
+          - fulfillment speed
+        description: Average days elapsed from order_date to shipped_date.
+        expr: days_to_ship
+        data_type: NUMBER
+        default_aggregation: avg
+      - name: delayed_shipment_count
+        synonyms:
+          - late shipments
+          - delayed orders
+        description: Total number of delayed shipments.
+        expr: IFF(is_delayed, 1, 0)
+        data_type: NUMBER
+        default_aggregation: sum
+
+  - name: inventory
+    description: >
+      Current warehouse stock levels, valuation, and stock health tiers from
+      DT_INVENTORY_HEALTH.
+    base_table:
+      database: COCO_DB
+      schema: TARGET_MART
+      table: DT_INVENTORY_HEALTH
+    primary_key:
+      columns:
+        - inventory_id
+    dimensions:
+      - name: inventory_id
+        description: Unique inventory balance identifier.
+        expr: inventory_id
+        data_type: NUMBER
+        unique: true
+      - name: product_id
+        description: Foreign key referencing the stocked product.
+        expr: product_id
+        data_type: NUMBER
+      - name: product_name
+        synonyms:
+          - item name
+          - sku
+        description: Name of the stocked product.
+        expr: product_name
+        data_type: VARCHAR
+      - name: category_name
+        synonyms:
+          - category
+        description: Product category.
+        expr: category_name
+        data_type: VARCHAR
+      - name: warehouse_name
+        synonyms:
+          - warehouse
+          - facility
+        description: Warehouse holding the inventory.
+        expr: warehouse_name
+        data_type: VARCHAR
+      - name: warehouse_region
+        synonyms:
+          - region
+        description: Region of the warehouse.
+        expr: warehouse_region
+        data_type: VARCHAR
+        sample_values:
+          - North America
+          - Europe
+          - Asia-Pacific
+          - United States
+      - name: stock_status
+        synonyms:
+          - inventory health
+          - stock tier
+        description: Stock health classification (CRITICAL, LOW, HEALTHY, OVERSTOCK).
+        expr: stock_status
+        data_type: VARCHAR
+        sample_values:
+          - CRITICAL
+          - LOW
+          - HEALTHY
+          - OVERSTOCK
+    time_dimensions:
+      - name: updated_at
+        description: Timestamp when inventory was last updated.
+        expr: updated_at
+        data_type: TIMESTAMP_LTZ
+    measures:
+      - name: total_qty_on_hand
+        synonyms:
+          - quantity on hand
+          - stock units
+          - available inventory
+        description: Total units currently on hand across warehouses.
+        expr: qty_on_hand
+        data_type: NUMBER
+        default_aggregation: sum
+      - name: total_inventory_value
+        synonyms:
+          - inventory valuation
+          - stock value
+        description: Total USD value of on-hand inventory (qty_on_hand * unit_price).
+        expr: inventory_value
+        data_type: NUMBER
+        default_aggregation: sum
+
+relationships:
+  - name: orders_to_customers
+    # SCD2 dimension has multiple rows per customer_id; always apply
+    # customers.is_current = TRUE AND COALESCE(customers.is_deleted, FALSE) = FALSE
+    # when joining orders to customers to prevent revenue fan-out.
+    left_table: orders
+    right_table: customers
+    relationship_columns:
+      - left_column: customer_id
+        right_column: customer_id
+    join_type: left_outer
+    relationship_type: many_to_many
+  - name: shipments_to_orders
+    left_table: shipments
+    right_table: orders
+    relationship_columns:
+      - left_column: order_id
+        right_column: order_id
+    join_type: left_outer
+    relationship_type: many_to_one
+  - name: inventory_to_products
+    left_table: inventory
+    right_table: products
+    relationship_columns:
+      - left_column: product_id
+        right_column: product_id
+    join_type: left_outer
+    relationship_type: many_to_one
+
+verified_queries:
+  - name: top_enterprise_region_last_month
+    question: Which region had the highest Enterprise revenue last month?
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        region_name,
+        SUM(total_amount) AS total_revenue,
+        COUNT(DISTINCT order_id) AS order_count
+      FROM COCO_DB.TARGET_MART.DT_FACT_ORDERS
+      WHERE UPPER(customer_tier) = 'ENTERPRISE'
+        AND order_date >= DATE_TRUNC('month', DATEADD('month', -1, CURRENT_DATE()))
+        AND order_date < DATE_TRUNC('month', CURRENT_DATE())
+      GROUP BY region_name
+      ORDER BY total_revenue DESC
+      LIMIT 1;
+
+  - name: delayed_shipments_by_carrier
+    question: What is the delayed shipment count and average days to ship by carrier?
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        carrier,
+        COUNT(DISTINCT shipment_id) AS shipment_count,
+        SUM(IFF(is_delayed, 1, 0)) AS delayed_shipment_count,
+        ROUND(AVG(days_to_ship), 2) AS avg_days_to_ship
+      FROM COCO_DB.TARGET_MART.DT_FACT_SHIPMENTS
+      GROUP BY carrier
+      ORDER BY delayed_shipment_count DESC;
+
+  - name: critical_and_low_inventory_by_warehouse
+    question: Which warehouses have CRITICAL or LOW stock items and what is their inventory value?
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        warehouse_name,
+        stock_status,
+        COUNT(DISTINCT product_id) AS sku_count,
+        SUM(qty_on_hand) AS total_qty_on_hand,
+        SUM(inventory_value) AS total_inventory_value
+      FROM COCO_DB.TARGET_MART.DT_INVENTORY_HEALTH
+      WHERE stock_status IN ('CRITICAL', 'LOW')
+      GROUP BY warehouse_name, stock_status
+      ORDER BY total_inventory_value DESC;
+
+  - name: active_customers_by_tier_and_region
+    question: How many active customers do we currently have by region and tier?
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        region_name,
+        tier,
+        COUNT(DISTINCT customer_id) AS active_customer_count
+      FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2
+      WHERE is_current = TRUE
+        AND COALESCE(is_deleted, FALSE) = FALSE
+      GROUP BY region_name, tier
+      ORDER BY region_name, active_customer_count DESC;
+
+  - name: revenue_and_units_by_order_status
+    question: Show total revenue, order count, and units sold broken down by order status.
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        order_status,
+        COUNT(DISTINCT order_id) AS order_count,
+        SUM(total_amount) AS total_revenue,
+        SUM(total_units) AS total_units,
+        ROUND(AVG(total_amount), 2) AS avg_order_value
+      FROM COCO_DB.TARGET_MART.DT_FACT_ORDERS
+      GROUP BY order_status
+      ORDER BY total_revenue DESC;
+
+  - name: catalog_pricing_by_category
+    question: What is the average unit price and product count for each product category?
+    verified_at: 1797465600
+    verified_by: coco_data_platform
+    sql: >
+      SELECT
+        category_name,
+        COUNT(DISTINCT product_id) AS product_count,
+        ROUND(AVG(unit_price), 2) AS avg_unit_price
+      FROM COCO_DB.TARGET_MART.DT_DIM_PRODUCTS
+      GROUP BY category_name
+      ORDER BY avg_unit_price DESC;
