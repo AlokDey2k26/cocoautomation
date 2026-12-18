@@ -415,35 +415,35 @@ BEGIN
   -- 3.4 Prune Hard-Deleted Customers from AI Intelligence & Catalog Embeddings
   -- --------------------------------------------------------------------------
   DELETE FROM COCO_DB.AI_OPS.AI_CUSTOMER_INTELLIGENCE AS ci
-  WHERE EXISTS (
-    SELECT 1
+  WHERE ci.customer_id IN (
+    SELECT c.customer_id
     FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS c
-    WHERE c.customer_id = ci.customer_id
-      AND c.is_deleted = TRUE
-      AND NOT EXISTS (
-        SELECT 1
-        FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS cur
-        WHERE cur.customer_id = ci.customer_id
-          AND cur.is_current = TRUE
-          AND COALESCE(cur.is_deleted, FALSE) = FALSE
-      )
-  );
+    WHERE c.is_deleted = TRUE
+      AND c.customer_id IS NOT NULL
+  )
+    AND ci.customer_id NOT IN (
+      SELECT cur.customer_id
+      FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS cur
+      WHERE cur.is_current = TRUE
+        AND COALESCE(cur.is_deleted, FALSE) = FALSE
+        AND cur.customer_id IS NOT NULL
+    );
   v_pruned_rows := SQLROWCOUNT;
 
   DELETE FROM COCO_DB.AI_OPS.AI_CATALOG_EMBEDDINGS AS emb
   WHERE emb.entity_type = 'CUSTOMER'
-    AND EXISTS (
-      SELECT 1
+    AND emb.entity_id IN (
+      SELECT c.customer_id
       FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS c
-      WHERE c.customer_id = emb.entity_id
-        AND c.is_deleted = TRUE
-        AND NOT EXISTS (
-          SELECT 1
-          FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS cur
-          WHERE cur.customer_id = emb.entity_id
-            AND cur.is_current = TRUE
-            AND COALESCE(cur.is_deleted, FALSE) = FALSE
-        )
+      WHERE c.is_deleted = TRUE
+        AND c.customer_id IS NOT NULL
+    )
+    AND emb.entity_id NOT IN (
+      SELECT cur.customer_id
+      FROM COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 AS cur
+      WHERE cur.is_current = TRUE
+        AND COALESCE(cur.is_deleted, FALSE) = FALSE
+        AND cur.customer_id IS NOT NULL
     );
   v_pruned_rows := v_pruned_rows + SQLROWCOUNT;
 
