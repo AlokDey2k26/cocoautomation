@@ -115,3 +115,66 @@ jobs:
             snow sql -f "$f" -x
             echo "::endgroup::"
           done
+
+      - name: Deploy Cortex Analyst Semantic Model & Streamlit Control Tower
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SNOWFLAKE_PRIVATE_KEY_RAW: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_RAW }}
+          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+          SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+          SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SNOWFLAKE_PRIVATE_KEY_RAW:-}" ]; then
+            export SNOWFLAKE_AUTHENTICATOR="SNOWFLAKE_JWT"
+            unset SNOWFLAKE_PASSWORD
+          elif [ -n "${SNOWFLAKE_PASSWORD:-}" ]; then
+            unset SNOWFLAKE_PRIVATE_KEY_RAW
+            unset SNOWFLAKE_AUTHENTICATOR
+          else
+            echo "::error::Neither SNOWFLAKE_PRIVATE_KEY_RAW nor SNOWFLAKE_PASSWORD is set in GitHub Secrets."
+            exit 1
+          fi
+
+          echo "::group::Create internal stages for Semantic Model & Streamlit"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE SCHEMA AI_OPS;
+            CREATE STAGE IF NOT EXISTS COCO_DB.AI_OPS.SEMANTIC_MODELS
+              DIRECTORY = (ENABLE = TRUE)
+              COMMENT = 'Cortex Analyst semantic model definitions';
+            CREATE STAGE IF NOT EXISTS COCO_DB.AI_OPS.STREAMLIT_STAGE
+              DIRECTORY = (ENABLE = TRUE)
+              COMMENT = 'Streamlit in Snowflake Control Tower source files';
+          "
+          echo "::endgroup::"
+
+          echo "::group::Upload Semantic Model YAML & Streamlit Control Tower app"
+          snow stage copy "semantic_models/coco_erp_semantic_model.yaml" "@COCO_DB.AI_OPS.SEMANTIC_MODELS" --overwrite -x
+          snow stage copy "app/streamlit_control_tower.py" "@COCO_DB.AI_OPS.STREAMLIT_STAGE" --overwrite -x
+          echo "::endgroup::"
+
+          echo "::group::Create or Replace Streamlit Control Tower & apply grants"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE SCHEMA AI_OPS;
+            CREATE OR REPLACE STREAMLIT COCO_DB.AI_OPS.COCO_CONTROL_TOWER
+              FROM '@COCO_DB.AI_OPS.STREAMLIT_STAGE'
+              MAIN_FILE = 'streamlit_control_tower.py'
+              QUERY_WAREHOUSE = COCO_ETL_WH
+              TITLE = 'COCO Data & AI Control Tower'
+              COMMENT = 'V2 Operational & Cortex AI Control Plane';
+            EXECUTE IMMEDIATE \$\$
+            BEGIN
+              EXECUTE IMMEDIATE 'ALTER STREAMLIT COCO_DB.AI_OPS.COCO_CONTROL_TOWER ADD LIVE VERSION FROM LAST';
+            EXCEPTION WHEN OTHER THEN NULL;
+            END;
+            \$\$;
+            GRANT READ ON STAGE COCO_DB.AI_OPS.SEMANTIC_MODELS TO ROLE COCO_AI_ROLE;
+            GRANT READ ON STAGE COCO_DB.AI_OPS.SEMANTIC_MODELS TO ROLE COCO_ANALYST_ROLE;
+            GRANT USAGE ON STREAMLIT COCO_DB.AI_OPS.COCO_CONTROL_TOWER TO ROLE COCO_AI_ROLE;
+            GRANT USAGE ON STREAMLIT COCO_DB.AI_OPS.COCO_CONTROL_TOWER TO ROLE COCO_ANALYST_ROLE;
+          "
+          echo "::endgroup::"

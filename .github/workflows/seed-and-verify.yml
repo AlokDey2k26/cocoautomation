@@ -1,0 +1,110 @@
+name: Seed & Verify COCO_DB Pipeline (Non-Prod)
+
+on:
+  workflow_run:
+    workflows: ["Deploy COCO_DB Pipeline (Production)"]
+    types: [completed]
+    branches: [feat/v2-data-ai-platform]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snowflake-seed-verify
+  cancel-in-progress: false
+
+jobs:
+  seed-and-verify:
+    name: Seed Sample ERP Data & Run End-to-End Verification
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Install Snowflake CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install snowflake-cli==3.36.0
+
+      - name: Seed 10 ERP tables & execute full V2 pipeline live
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SNOWFLAKE_PRIVATE_KEY_RAW: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_RAW }}
+          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+          SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+          SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SNOWFLAKE_PRIVATE_KEY_RAW:-}" ]; then
+            export SNOWFLAKE_AUTHENTICATOR="SNOWFLAKE_JWT"
+            unset SNOWFLAKE_PASSWORD
+          elif [ -n "${SNOWFLAKE_PASSWORD:-}" ]; then
+            unset SNOWFLAKE_PRIVATE_KEY_RAW
+            unset SNOWFLAKE_AUTHENTICATOR
+          else
+            echo "::error::Neither SNOWFLAKE_PRIVATE_KEY_RAW nor SNOWFLAKE_PASSWORD is set in GitHub Secrets."
+            exit 1
+          fi
+
+          echo "::group::1. Idempotent Seed Data (sql/step_05_source_seed_data.sql)"
+          snow sql -f "sql/step_05_source_seed_data.sql" -x
+          echo "::endgroup::"
+
+          echo "::group::2. Run Schema Drift Check & SCD2 Customer Merge"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE WAREHOUSE COCO_ETL_WH;
+            CALL COCO_DB.OPENFLOW_CTL.SP_SYNC_ALL_REGISTERED_DRIFT();
+            CALL COCO_DB.OPENFLOW_CTL.SP_MERGE_DIM_CUSTOMERS();
+          "
+          echo "::endgroup::"
+
+          echo "::group::3. Refresh all 5 Dynamic Tables"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE WAREHOUSE COCO_ETL_WH;
+            ALTER DYNAMIC TABLE COCO_DB.TARGET_MART.DT_DIM_CUSTOMERS_SCD2 REFRESH;
+            ALTER DYNAMIC TABLE COCO_DB.TARGET_MART.DT_FACT_ORDERS REFRESH;
+            ALTER DYNAMIC TABLE COCO_DB.TARGET_MART.DT_DIM_PRODUCTS REFRESH;
+            ALTER DYNAMIC TABLE COCO_DB.TARGET_MART.DT_FACT_SHIPMENTS REFRESH;
+            ALTER DYNAMIC TABLE COCO_DB.TARGET_MART.DT_INVENTORY_HEALTH REFRESH;
+          "
+          echo "::endgroup::"
+
+          echo "::group::4. Run Cortex AI Enrichment, ML Anomaly/Forecasting & DQ Summary"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE WAREHOUSE COCO_ETL_WH;
+            CALL COCO_DB.AI_OPS.SP_RUN_CORTEX_ENRICHMENT();
+            CALL COCO_DB.AI_OPS.SP_RUN_ML_ANOMALY_AND_FORECAST();
+            CALL COCO_DB.AI_OPS.SP_RUN_DQ_OBSERVABILITY_SUMMARY();
+          "
+          echo "::endgroup::"
+
+          echo "::group::5. Live End-to-End Row Count & Audit Verification"
+          snow sql -x -q "
+            USE DATABASE COCO_DB;
+            USE WAREHOUSE COCO_ETL_WH;
+            SELECT 'SOURCE_ERP.CUSTOMERS' AS object_name, COUNT(*) AS row_count FROM COCO_DB.SOURCE_ERP.CUSTOMERS
+            UNION ALL SELECT 'SOURCE_ERP.ORDERS', COUNT(*) FROM COCO_DB.SOURCE_ERP.ORDERS
+            UNION ALL SELECT 'TARGET_MART.DIM_CUSTOMERS_SCD2', COUNT(*) FROM COCO_DB.TARGET_MART.DIM_CUSTOMERS_SCD2
+            UNION ALL SELECT 'TARGET_MART.DT_FACT_ORDERS', COUNT(*) FROM COCO_DB.TARGET_MART.DT_FACT_ORDERS
+            UNION ALL SELECT 'TARGET_MART.DT_INVENTORY_HEALTH', COUNT(*) FROM COCO_DB.TARGET_MART.DT_INVENTORY_HEALTH
+            UNION ALL SELECT 'AI_OPS.AI_CUSTOMER_INTELLIGENCE', COUNT(*) FROM COCO_DB.AI_OPS.AI_CUSTOMER_INTELLIGENCE
+            UNION ALL SELECT 'AI_OPS.AI_ORDER_RISK_CLASSIFICATION', COUNT(*) FROM COCO_DB.AI_OPS.AI_ORDER_RISK_CLASSIFICATION
+            UNION ALL SELECT 'AI_OPS.AI_CATALOG_EMBEDDINGS', COUNT(*) FROM COCO_DB.AI_OPS.AI_CATALOG_EMBEDDINGS
+            UNION ALL SELECT 'AI_OPS.ML_REVENUE_ANOMALIES', COUNT(*) FROM COCO_DB.AI_OPS.ML_REVENUE_ANOMALIES
+            UNION ALL SELECT 'AI_OPS.ML_REVENUE_FORECAST_30D', COUNT(*) FROM COCO_DB.AI_OPS.ML_REVENUE_FORECAST_30D
+            UNION ALL SELECT 'AI_OPS.DQ_OBSERVABILITY_LOG', COUNT(*) FROM COCO_DB.AI_OPS.DQ_OBSERVABILITY_LOG;
+          "
+          echo "::endgroup::"
