@@ -26,6 +26,35 @@ FROM COCO_DB.TARGET_MART.DT_FACT_ORDERS
 WHERE order_date IS NOT NULL
 GROUP BY order_date::TIMESTAMP_NTZ;
 
+-- Strict train/eval split for SNOWFLAKE.ML.ANOMALY_DETECTION:
+-- All evaluation timestamps must be strictly after MAX(ts) in fitting data,
+-- while keeping at least 12 historical points in the fitting baseline.
+CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE_TRAIN AS
+WITH ranked AS (
+  SELECT
+    ts,
+    daily_revenue,
+    ROW_NUMBER() OVER (ORDER BY ts DESC) AS rn_desc,
+    COUNT(*) OVER ()                     AS total_days
+  FROM COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE
+)
+SELECT ts, daily_revenue
+FROM ranked
+WHERE rn_desc > LEAST(10, GREATEST(1, total_days - 12));
+
+CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE_EVAL AS
+WITH ranked AS (
+  SELECT
+    ts,
+    daily_revenue,
+    ROW_NUMBER() OVER (ORDER BY ts DESC) AS rn_desc,
+    COUNT(*) OVER ()                     AS total_days
+  FROM COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE
+)
+SELECT ts, daily_revenue
+FROM ranked
+WHERE rn_desc <= LEAST(10, GREATEST(1, total_days - 12));
+
 CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS AS
 SELECT
   shipped_date::TIMESTAMP_NTZ          AS ts,
@@ -34,6 +63,34 @@ SELECT
 FROM COCO_DB.TARGET_MART.DT_FACT_SHIPMENTS
 WHERE shipped_date IS NOT NULL
 GROUP BY shipped_date::TIMESTAMP_NTZ;
+
+CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS_TRAIN AS
+WITH ranked AS (
+  SELECT
+    ts,
+    avg_days_to_ship,
+    delayed_count,
+    ROW_NUMBER() OVER (ORDER BY ts DESC) AS rn_desc,
+    COUNT(*) OVER ()                     AS total_days
+  FROM COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS
+)
+SELECT ts, avg_days_to_ship, delayed_count
+FROM ranked
+WHERE rn_desc > LEAST(10, GREATEST(1, total_days - 12));
+
+CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS_EVAL AS
+WITH ranked AS (
+  SELECT
+    ts,
+    avg_days_to_ship,
+    delayed_count,
+    ROW_NUMBER() OVER (ORDER BY ts DESC) AS rn_desc,
+    COUNT(*) OVER ()                     AS total_days
+  FROM COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS
+)
+SELECT ts, avg_days_to_ship, delayed_count
+FROM ranked
+WHERE rn_desc <= LEAST(10, GREATEST(1, total_days - 12));
 
 CREATE OR REPLACE VIEW COCO_DB.AI_OPS.VW_ML_DAILY_PRODUCT_DEMAND AS
 WITH date_bounds AS (
@@ -188,14 +245,14 @@ BEGIN
   -- 3.1 Revenue Anomaly Detection
   -- --------------------------------------------------------------------------
   CREATE OR REPLACE SNOWFLAKE.ML.ANOMALY_DETECTION COCO_DB.AI_OPS.ML_REVENUE_ANOMALY_MODEL(
-    INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE'),
+    INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE_TRAIN'),
     TIMESTAMP_COLNAME => 'TS',
     TARGET_COLNAME => 'DAILY_REVENUE',
     LABEL_COLNAME => ''
   );
 
   CALL COCO_DB.AI_OPS.ML_REVENUE_ANOMALY_MODEL!DETECT_ANOMALIES(
-    INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE'),
+    INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_REVENUE_EVAL'),
     TIMESTAMP_COLNAME => 'TS',
     TARGET_COLNAME => 'DAILY_REVENUE',
     CONFIG_OBJECT => {'prediction_interval': 0.95}
@@ -238,14 +295,14 @@ BEGIN
   -- --------------------------------------------------------------------------
   IF (:v_ship_days >= 14) THEN
     CREATE OR REPLACE SNOWFLAKE.ML.ANOMALY_DETECTION COCO_DB.AI_OPS.ML_SHIPMENT_DELAY_ANOMALY_MODEL(
-      INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS'),
+      INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS_TRAIN'),
       TIMESTAMP_COLNAME => 'TS',
       TARGET_COLNAME => 'AVG_DAYS_TO_SHIP',
       LABEL_COLNAME => ''
     );
 
     CALL COCO_DB.AI_OPS.ML_SHIPMENT_DELAY_ANOMALY_MODEL!DETECT_ANOMALIES(
-      INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS'),
+      INPUT_DATA => SYSTEM$REFERENCE('VIEW', 'COCO_DB.AI_OPS.VW_ML_DAILY_SHIPMENT_DELAYS_EVAL'),
       TIMESTAMP_COLNAME => 'TS',
       TARGET_COLNAME => 'AVG_DAYS_TO_SHIP',
       CONFIG_OBJECT => {'prediction_interval': 0.95}
