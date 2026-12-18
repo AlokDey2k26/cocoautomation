@@ -31,16 +31,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install snowflake-cli==3.2.0
 
-      - name: Test Snowflake JWT connection
+      - name: Test Snowflake connection (JWT preferred, V1 password fallback)
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
-          SNOWFLAKE_AUTHENTICATOR: SNOWFLAKE_JWT
           SNOWFLAKE_PRIVATE_KEY_RAW: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_RAW }}
+          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
           SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
-        run: snow connection test -x
+        run: |
+          set -euo pipefail
+          if [ -n "${SNOWFLAKE_PRIVATE_KEY_RAW:-}" ]; then
+            export SNOWFLAKE_AUTHENTICATOR="SNOWFLAKE_JWT"
+            unset SNOWFLAKE_PASSWORD
+            echo "Authenticating with Key-Pair JWT (recommended)."
+          elif [ -n "${SNOWFLAKE_PASSWORD:-}" ]; then
+            unset SNOWFLAKE_PRIVATE_KEY_RAW
+            unset SNOWFLAKE_AUTHENTICATOR
+            echo "::warning::Using V1 SNOWFLAKE_PASSWORD fallback. Add SNOWFLAKE_PRIVATE_KEY_RAW to auto-upgrade to Key-Pair JWT."
+          else
+            echo "::error::Neither SNOWFLAKE_PRIVATE_KEY_RAW nor SNOWFLAKE_PASSWORD is set in GitHub Secrets."
+            exit 1
+          fi
+          snow connection test -x
 
       # Explicit ordered deployment array:
       # - step_00 (one-time admin bootstrap) is excluded from routine CI/CD
@@ -51,13 +65,23 @@ jobs:
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
-          SNOWFLAKE_AUTHENTICATOR: SNOWFLAKE_JWT
           SNOWFLAKE_PRIVATE_KEY_RAW: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_RAW }}
+          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
           SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
         run: |
           set -euo pipefail
+          if [ -n "${SNOWFLAKE_PRIVATE_KEY_RAW:-}" ]; then
+            export SNOWFLAKE_AUTHENTICATOR="SNOWFLAKE_JWT"
+            unset SNOWFLAKE_PASSWORD
+          elif [ -n "${SNOWFLAKE_PASSWORD:-}" ]; then
+            unset SNOWFLAKE_PRIVATE_KEY_RAW
+            unset SNOWFLAKE_AUTHENTICATOR
+          else
+            echo "::error::Neither SNOWFLAKE_PRIVATE_KEY_RAW nor SNOWFLAKE_PASSWORD is set in GitHub Secrets."
+            exit 1
+          fi
           SCRIPTS=(
             "sql/step_01_database_and_schemas.sql"
             "sql/step_02_notification_integration.sql"
