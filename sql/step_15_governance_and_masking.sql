@@ -167,9 +167,8 @@ GRANT SELECT ON TABLE COCO_DB.AI_OPS.DQ_OBSERVABILITY_LOG TO ROLE COCO_AI_ROLE;
 GRANT SELECT ON TABLE COCO_DB.AI_OPS.DQ_OBSERVABILITY_LOG TO ROLE COCO_ANALYST_ROLE;
 
 -- ----------------------------------------------------------------------------
--- 7. Task Ownership Handoff to Least-Privilege COCO_TASK_ROLE
+-- 7. Task Ownership Handoff Note
 -- ----------------------------------------------------------------------------
--- Ensures all Serverless Task Graph tasks execute under least-privilege
--- COCO_TASK_ROLE and strictly respect append-only audit grants.
-GRANT OWNERSHIP ON ALL TASKS IN SCHEMA COCO_DB.OPENFLOW_CTL
-  TO ROLE COCO_TASK_ROLE COPY CURRENT GRANTS;
+-- Atomic DAG ownership handoff to COCO_TASK_ROLE is executed in
+-- sql/step_10_automated_tasks.sql after all tasks in the DAG are created/updated
+-- so every predecessor and child task always shares the same owner role.
