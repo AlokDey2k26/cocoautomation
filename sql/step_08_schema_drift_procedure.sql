@@ -421,7 +421,7 @@ BEGIN
     FROM COCO_DB.OPENFLOW_CTL.PIPELINE_TABLE_REGISTRY
     WHERE is_active = TRUE
       AND load_strategy IN ('SCD2_STREAM', 'FACT_MERGE')
-    ORDER BY registry_id
+    ORDER BY source_table_name, target_table_name
   );
 
   LET cur_pipe CURSOR FOR rs_pipelines;
