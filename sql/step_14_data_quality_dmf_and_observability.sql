@@ -246,9 +246,119 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 6. Four Metadata-Driven Snowflake Alerts (COCO_DB.AI_OPS)
---    All alert destinations are loaded dynamically from OPENFLOW_CTL.ALERT_CONFIG
+-- 6. Metadata-Driven Alert Dispatcher & Four Snowflake Alerts (COCO_DB.AI_OPS)
+--    All alert destinations are loaded dynamically from OPENFLOW_CTL.ALERT_CONFIG.
+--    Using a stored procedure for alert actions prevents CLI semicolon-splitting
+--    and keeps alert routing logic DRY and Standard/Enterprise compatible.
 -- ----------------------------------------------------------------------------
+
+CREATE OR REPLACE PROCEDURE COCO_DB.AI_OPS.SP_DISPATCH_ALERT(p_alert_category VARCHAR)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  v_cnt         NUMBER := 0;
+  v_summary     VARCHAR(4000) := '';
+  v_subject     VARCHAR(512) := '';
+  v_body        VARCHAR(4000) := '';
+  v_integration VARCHAR(128);
+  v_recipient   VARCHAR(256);
+  v_sent        NUMBER := 0;
+BEGIN
+  IF (p_alert_category = 'PIPELINE_FAILURE') THEN
+    SELECT
+      COUNT(*),
+      COALESCE(
+        NULLIF(LEFT(LISTAGG(DISTINCT task_name || ' (' || COALESCE(procedure_name, 'N/A') || ')', ', '), 2000), ''),
+        'Unnamed pipeline task'
+      )
+    INTO :v_cnt, :v_summary
+    FROM COCO_DB.OPENFLOW_CTL.PIPELINE_RUN_AUDIT
+    WHERE status = 'FAILED'
+      AND start_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP());
+
+    v_subject := '[COCO Platform] Pipeline Failure Alert (' || :v_cnt::VARCHAR || ' failures)';
+    v_body := 'Detected ' || :v_cnt::VARCHAR
+      || ' failed pipeline run(s) in the last 15 minutes across: ' || :v_summary
+      || '. Inspect OPENFLOW_CTL.PIPELINE_RUN_AUDIT and AI_OPS.COCO_EVENT_TABLE for diagnostics.';
+
+  ELSEIF (p_alert_category = 'SCHEMA_DRIFT') THEN
+    SELECT
+      COUNT(*),
+      COALESCE(
+        NULLIF(LEFT(LISTAGG(target_table_name || '.' || COALESCE(column_name, '*') || ' [' || change_type || ']', ' | '), 3000), ''),
+        'Breaking schema drift detected'
+      )
+    INTO :v_cnt, :v_summary
+    FROM COCO_DB.OPENFLOW_CTL.SCHEMA_DRIFT_AUDIT_LOG
+    WHERE change_type IN ('DROP_COLUMN_ALERT', 'TYPE_CHANGE_ALERT')
+      AND event_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP());
+
+    v_subject := '[COCO Platform] Breaking Schema Drift Alert (' || :v_cnt::VARCHAR || ' events)';
+    v_body := 'Detected breaking schema drift events requiring review: ' || :v_summary;
+
+  ELSEIF (p_alert_category = 'ML_ANOMALY') THEN
+    SELECT
+      COUNT(*),
+      COALESCE(
+        NULLIF(LEFT(LISTAGG(TO_VARCHAR(ts, 'YYYY-MM-DD') || ' actual=' || ROUND(y, 2)::VARCHAR || ' forecast=' || ROUND(forecast, 2)::VARCHAR, ' | '), 3000), ''),
+        'Revenue anomaly detected'
+      )
+    INTO :v_cnt, :v_summary
+    FROM COCO_DB.AI_OPS.ML_REVENUE_ANOMALIES
+    WHERE is_anomaly = TRUE
+      AND detected_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP());
+
+    v_subject := '[COCO Platform] Cortex ML Revenue Anomaly Alert (' || :v_cnt::VARCHAR || ' anomalies)';
+    v_body := 'Detected revenue anomalies in the last 60 minutes: ' || :v_summary;
+
+  ELSEIF (p_alert_category = 'DQ_BREACH') THEN
+    SELECT
+      COALESCE(SUM(breach_count), 0),
+      COALESCE(
+        NULLIF(LEFT(LISTAGG(table_name || '.' || metric_name || '=' || metric_value::VARCHAR, ' | '), 3000), ''),
+        'SCD2 single-current-row invariant breached'
+      )
+    INTO :v_cnt, :v_summary
+    FROM COCO_DB.AI_OPS.DQ_OBSERVABILITY_LOG
+    WHERE breach_count > 0
+      AND checked_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP());
+
+    v_subject := '[COCO Platform] Data Quality Breach Alert (breaches=' || :v_cnt::VARCHAR || ')';
+    v_body := 'Detected Data Quality breaches: ' || :v_summary;
+
+  ELSE
+    RETURN 'SKIPPED: unknown alert_category=' || COALESCE(:p_alert_category, 'NULL');
+  END IF;
+
+  LET cur_routes CURSOR FOR
+    SELECT channel_type, notification_integration, recipient_target
+    FROM COCO_DB.OPENFLOW_CTL.ALERT_CONFIG
+    WHERE alert_category = :p_alert_category
+      AND is_enabled = TRUE;
+
+  FOR rec IN cur_routes DO
+    BEGIN
+      v_integration := rec.notification_integration;
+      v_recipient := rec.recipient_target;
+      IF (UPPER(rec.channel_type) = 'EMAIL') THEN
+        CALL SYSTEM$SEND_EMAIL(:v_integration, :v_recipient, :v_subject, :v_body);
+      ELSE
+        CALL SYSTEM$SEND_SNOWFLAKE_NOTIFICATION(
+          SNOWFLAKE.NOTIFICATION.TEXT_PLAIN(:v_body),
+          SNOWFLAKE.NOTIFICATION.INTEGRATION(:v_integration)
+        );
+      END IF;
+      v_sent := v_sent + 1;
+    EXCEPTION WHEN OTHER THEN NULL;
+    END;
+  END FOR;
+
+  RETURN 'DISPATCHED(' || :p_alert_category || '): routes_notified=' || :v_sent::VARCHAR;
+END;
+$$;
 
 -- 6.1 Pipeline Failure Alert
 CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_PIPELINE_FAILURE
@@ -262,53 +372,7 @@ CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_PIPELINE_FAILURE
         AND start_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP())
     )
   )
-  THEN
-    BEGIN
-      LET v_failed_cnt NUMBER := 0;
-      LET v_summary VARCHAR(4000) := '';
-      LET v_integration VARCHAR(128);
-      LET v_recipient VARCHAR(256);
-      LET v_subject VARCHAR(512);
-      LET v_body VARCHAR(4000);
-
-      SELECT
-        COUNT(*),
-        COALESCE(
-          NULLIF(LEFT(LISTAGG(DISTINCT task_name || ' (' || COALESCE(procedure_name, 'N/A') || ')', ', '), 2000), ''),
-          'Unnamed pipeline task'
-        )
-      INTO :v_failed_cnt, :v_summary
-      FROM COCO_DB.OPENFLOW_CTL.PIPELINE_RUN_AUDIT
-      WHERE status = 'FAILED'
-        AND start_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP());
-
-      v_subject := '[COCO Platform] Pipeline Failure Alert (' || :v_failed_cnt::VARCHAR || ' failures)';
-      v_body := 'Detected ' || :v_failed_cnt::VARCHAR
-        || ' failed pipeline run(s) in the last 15 minutes across: ' || :v_summary
-        || '. Inspect OPENFLOW_CTL.PIPELINE_RUN_AUDIT and AI_OPS.COCO_EVENT_TABLE for diagnostics.';
-
-      LET cur_routes CURSOR FOR
-        SELECT channel_type, notification_integration, recipient_target
-        FROM COCO_DB.OPENFLOW_CTL.ALERT_CONFIG
-        WHERE alert_category = 'PIPELINE_FAILURE'
-          AND is_enabled = TRUE;
-
-      FOR rec IN cur_routes DO
-        BEGIN
-          v_integration := rec.notification_integration;
-          v_recipient := rec.recipient_target;
-          IF (UPPER(rec.channel_type) = 'EMAIL') THEN
-            CALL SYSTEM$SEND_EMAIL(:v_integration, :v_recipient, :v_subject, :v_body);
-          ELSE
-            CALL SYSTEM$SEND_SNOWFLAKE_NOTIFICATION(
-              SNOWFLAKE.NOTIFICATION.TEXT_PLAIN(:v_body),
-              SNOWFLAKE.NOTIFICATION.INTEGRATION(:v_integration)
-            );
-          END IF;
-        EXCEPTION WHEN OTHER THEN NULL;
-        END;
-      END FOR;
-    END;
+  THEN CALL COCO_DB.AI_OPS.SP_DISPATCH_ALERT('PIPELINE_FAILURE');
 
 -- 6.2 Breaking Schema Drift Alert (DROP_COLUMN_ALERT / TYPE_CHANGE_ALERT)
 CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_SCHEMA_DRIFT_BREAKING
@@ -322,51 +386,7 @@ CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_SCHEMA_DRIFT_BREAKING
         AND event_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP())
     )
   )
-  THEN
-    BEGIN
-      LET v_drift_cnt NUMBER := 0;
-      LET v_summary VARCHAR(4000) := '';
-      LET v_integration VARCHAR(128);
-      LET v_recipient VARCHAR(256);
-      LET v_subject VARCHAR(512);
-      LET v_body VARCHAR(4000);
-
-      SELECT
-        COUNT(*),
-        COALESCE(
-          NULLIF(LEFT(LISTAGG(target_table_name || '.' || COALESCE(column_name, '*') || ' [' || change_type || ']', ' | '), 3000), ''),
-          'Breaking schema drift detected'
-        )
-      INTO :v_drift_cnt, :v_summary
-      FROM COCO_DB.OPENFLOW_CTL.SCHEMA_DRIFT_AUDIT_LOG
-      WHERE change_type IN ('DROP_COLUMN_ALERT', 'TYPE_CHANGE_ALERT')
-        AND event_ts >= DATEADD('minute', -15, CURRENT_TIMESTAMP());
-
-      v_subject := '[COCO Platform] Breaking Schema Drift Alert (' || :v_drift_cnt::VARCHAR || ' events)';
-      v_body := 'Detected breaking schema drift events requiring review: ' || :v_summary;
-
-      LET cur_routes CURSOR FOR
-        SELECT channel_type, notification_integration, recipient_target
-        FROM COCO_DB.OPENFLOW_CTL.ALERT_CONFIG
-        WHERE alert_category = 'SCHEMA_DRIFT'
-          AND is_enabled = TRUE;
-
-      FOR rec IN cur_routes DO
-        BEGIN
-          v_integration := rec.notification_integration;
-          v_recipient := rec.recipient_target;
-          IF (UPPER(rec.channel_type) = 'EMAIL') THEN
-            CALL SYSTEM$SEND_EMAIL(:v_integration, :v_recipient, :v_subject, :v_body);
-          ELSE
-            CALL SYSTEM$SEND_SNOWFLAKE_NOTIFICATION(
-              SNOWFLAKE.NOTIFICATION.TEXT_PLAIN(:v_body),
-              SNOWFLAKE.NOTIFICATION.INTEGRATION(:v_integration)
-            );
-          END IF;
-        EXCEPTION WHEN OTHER THEN NULL;
-        END;
-      END FOR;
-    END;
+  THEN CALL COCO_DB.AI_OPS.SP_DISPATCH_ALERT('SCHEMA_DRIFT');
 
 -- 6.3 Revenue Anomaly Alert
 CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_REVENUE_ANOMALY
@@ -380,53 +400,9 @@ CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_REVENUE_ANOMALY
         AND detected_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP())
     )
   )
-  THEN
-    BEGIN
-      LET v_anom_cnt NUMBER := 0;
-      LET v_summary VARCHAR(4000) := '';
-      LET v_integration VARCHAR(128);
-      LET v_recipient VARCHAR(256);
-      LET v_subject VARCHAR(512);
-      LET v_body VARCHAR(4000);
+  THEN CALL COCO_DB.AI_OPS.SP_DISPATCH_ALERT('ML_ANOMALY');
 
-      SELECT
-        COUNT(*),
-        COALESCE(
-          NULLIF(LEFT(LISTAGG(TO_VARCHAR(ts, 'YYYY-MM-DD') || ' actual=' || ROUND(y, 2)::VARCHAR || ' forecast=' || ROUND(forecast, 2)::VARCHAR, ' | '), 3000), ''),
-          'Revenue anomaly detected'
-        )
-      INTO :v_anom_cnt, :v_summary
-      FROM COCO_DB.AI_OPS.ML_REVENUE_ANOMALIES
-      WHERE is_anomaly = TRUE
-        AND detected_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP());
-
-      v_subject := '[COCO Platform] Cortex ML Revenue Anomaly Alert (' || :v_anom_cnt::VARCHAR || ' anomalies)';
-      v_body := 'Detected revenue anomalies in the last 60 minutes: ' || :v_summary;
-
-      LET cur_routes CURSOR FOR
-        SELECT channel_type, notification_integration, recipient_target
-        FROM COCO_DB.OPENFLOW_CTL.ALERT_CONFIG
-        WHERE alert_category = 'ML_ANOMALY'
-          AND is_enabled = TRUE;
-
-      FOR rec IN cur_routes DO
-        BEGIN
-          v_integration := rec.notification_integration;
-          v_recipient := rec.recipient_target;
-          IF (UPPER(rec.channel_type) = 'EMAIL') THEN
-            CALL SYSTEM$SEND_EMAIL(:v_integration, :v_recipient, :v_subject, :v_body);
-          ELSE
-            CALL SYSTEM$SEND_SNOWFLAKE_NOTIFICATION(
-              SNOWFLAKE.NOTIFICATION.TEXT_PLAIN(:v_body),
-              SNOWFLAKE.NOTIFICATION.INTEGRATION(:v_integration)
-            );
-          END IF;
-        EXCEPTION WHEN OTHER THEN NULL;
-        END;
-      END FOR;
-    END;
-
--- 6.4 Data Quality Breach Alert
+-- 6.4 Data Quality Breach Alert (Standard & Enterprise Edition compatible)
 CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_DQ_BREACH
   WAREHOUSE = COCO_ETL_WH
   SCHEDULE = '60 MINUTE'
@@ -438,58 +414,16 @@ CREATE OR REPLACE ALERT COCO_DB.AI_OPS.ALT_DQ_BREACH
         AND checked_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP())
       UNION ALL
       SELECT 1
-      WHERE (
-        SELECT COCO_DB.AI_OPS.DMF_SCD2_SINGLE_CURRENT_ROW(
-          SELECT customer_id, is_current FROM COCO_DB.TARGET_MART.DIM_CUSTOMERS_SCD2
-        )
-      ) > 0
+      FROM (
+        SELECT customer_id
+        FROM COCO_DB.TARGET_MART.DIM_CUSTOMERS_SCD2
+        WHERE is_current = TRUE
+        GROUP BY customer_id
+        HAVING COUNT(*) > 1
+      )
     )
   )
-  THEN
-    BEGIN
-      LET v_breach_cnt NUMBER := 0;
-      LET v_summary VARCHAR(4000) := '';
-      LET v_integration VARCHAR(128);
-      LET v_recipient VARCHAR(256);
-      LET v_subject VARCHAR(512);
-      LET v_body VARCHAR(4000);
-
-      SELECT
-        COALESCE(SUM(breach_count), 0),
-        COALESCE(
-          NULLIF(LEFT(LISTAGG(table_name || '.' || metric_name || '=' || metric_value::VARCHAR, ' | '), 3000), ''),
-          'SCD2 single-current-row invariant breached'
-        )
-      INTO :v_breach_cnt, :v_summary
-      FROM COCO_DB.AI_OPS.DQ_OBSERVABILITY_LOG
-      WHERE breach_count > 0
-        AND checked_at >= DATEADD('minute', -60, CURRENT_TIMESTAMP());
-
-      v_subject := '[COCO Platform] Data Quality Breach Alert (breaches=' || :v_breach_cnt::VARCHAR || ')';
-      v_body := 'Detected Data Quality / DMF breaches: ' || :v_summary;
-
-      LET cur_routes CURSOR FOR
-        SELECT channel_type, notification_integration, recipient_target
-        FROM COCO_DB.OPENFLOW_CTL.ALERT_CONFIG
-        WHERE alert_category = 'DQ_BREACH'
-          AND is_enabled = TRUE;
-
-      FOR rec IN cur_routes DO
-        BEGIN
-          v_integration := rec.notification_integration;
-          v_recipient := rec.recipient_target;
-          IF (UPPER(rec.channel_type) = 'EMAIL') THEN
-            CALL SYSTEM$SEND_EMAIL(:v_integration, :v_recipient, :v_subject, :v_body);
-          ELSE
-            CALL SYSTEM$SEND_SNOWFLAKE_NOTIFICATION(
-              SNOWFLAKE.NOTIFICATION.TEXT_PLAIN(:v_body),
-              SNOWFLAKE.NOTIFICATION.INTEGRATION(:v_integration)
-            );
-          END IF;
-        EXCEPTION WHEN OTHER THEN NULL;
-        END;
-      END FOR;
-    END;
+  THEN CALL COCO_DB.AI_OPS.SP_DISPATCH_ALERT('DQ_BREACH');
 
 -- Resume all 4 alerts
 ALTER ALERT COCO_DB.AI_OPS.ALT_PIPELINE_FAILURE RESUME;
