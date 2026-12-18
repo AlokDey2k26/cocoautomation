@@ -2,7 +2,7 @@ name: Deploy COCO_DB Pipeline (Production)
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v2-data-ai-platform]
   workflow_dispatch:
 
 permissions:
